@@ -1,9 +1,31 @@
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
+import re
 from typing import List, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from backend.modelos.enums import EstadoJob, ModoEntrada, MotorCracking
 from backend.modelos.traduccion_llm import TraduccionLLM
+
+_PATRON_HASH_PELIGROSO = re.compile(r"(\$\(|`|;|\||&&|\|\|)")
+
+
+def _validar_nombre_archivo_seguro(valor: str, extensiones: tuple[str, ...]) -> str:
+    limpio = valor.strip()
+    if not limpio or any(ord(c) < 32 for c in limpio):
+        raise ValueError("Nombre de archivo inválido o con caracteres de control.")
+
+    if "/" in limpio or "\\" in limpio or limpio in (".", "..") or ".." in limpio:
+        raise ValueError(f"Ruta no permitida en '{valor}'. Solo se permite el nombre base del archivo.")
+
+    if PurePosixPath(limpio).name != limpio:
+        raise ValueError(f"Nombre de archivo no válido: '{valor}'.")
+
+    if not any(limpio.lower().endswith(ext) for ext in extensiones):
+        exts_str = ", ".join(extensiones)
+        raise ValueError(f"El archivo '{limpio}' debe tener una extensión permitida ({exts_str}).")
+
+    return limpio
 
 
 class OpcionesPredefinidas(BaseModel):
@@ -17,9 +39,7 @@ class OpcionesPredefinidas(BaseModel):
     def validar_rule(cls, v: Optional[str]) -> Optional[str]:
         if v is None or v == "":
             return None
-        if not v.lower().endswith(".rule"):
-            raise ValueError("La regla personalizada debe terminar en .rule.")
-        return v
+        return _validar_nombre_archivo_seguro(v, (".rule",))
 
 
 class HashJobCreate(BaseModel):
@@ -31,7 +51,7 @@ class HashJobCreate(BaseModel):
     # Requerido cuando modo == HASH; cuando es ZIP o DOCX puede venir ya extraído desde /archivo o extraerse en backend
     hash_objetivo: Optional[str] = Field(default=None, max_length=4096)
 
-    # Identificador o nombre seguro del archivo ZIP/DOCX subido (si aplica)
+    # Nombre base seguro del archivo ZIP/DOCX subido (si aplica)
     archivo_subido: Optional[str] = Field(default=None, max_length=255)
 
     # Diccionario seleccionado (nombre/ID seguro en datos/diccionarios o estándar)
@@ -46,13 +66,32 @@ class HashJobCreate(BaseModel):
     # Instrucciones libres en lenguaje natural para traducir con el LLM
     instrucciones_nl: Optional[str] = Field(default=None, max_length=600)
 
-    @field_validator("tipo_hash", "diccionario")
+    @field_validator("tipo_hash")
     @classmethod
-    def no_vacio_sin_control(cls, v: str) -> str:
+    def validar_tipo_hash(cls, v: str) -> str:
         limpio = v.strip()
         if not limpio or any(ord(c) < 32 for c in limpio):
-            raise ValueError("Campo inválido o con caracteres de control.")
+            raise ValueError("Tipo de hash inválido o con caracteres de control.")
+        if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", limpio):
+            raise ValueError("Tipo de hash contiene caracteres no permitidos.")
         return limpio
+
+    @field_validator("diccionario")
+    @classmethod
+    def validar_diccionario(cls, v: str) -> str:
+        limpio = v.strip()
+        if not limpio or any(ord(c) < 32 for c in limpio):
+            raise ValueError("Diccionario inválido o con caracteres de control.")
+        if "\\" in limpio or ".." in limpio or limpio.startswith("/"):
+            raise ValueError("Nombre/identificador de diccionario no permitido.")
+        return limpio
+
+    @field_validator("archivo_subido")
+    @classmethod
+    def validar_archivo_subido(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return None
+        return _validar_nombre_archivo_seguro(v, (".zip", ".docx"))
 
     @field_validator("hash_objetivo")
     @classmethod
@@ -60,8 +99,14 @@ class HashJobCreate(BaseModel):
         if v is None:
             return None
         limpio = v.strip()
-        if not limpio or any(c in limpio for c in "\r\n\x00"):
-            raise ValueError("El hash objetivo contiene caracteres inválidos.")
+        if not limpio:
+            raise ValueError("El hash objetivo no puede estar vacío.")
+        if any(ord(c) < 32 or ord(c) == 127 for c in limpio):
+            raise ValueError("El hash objetivo contiene caracteres de control.")
+        if any(ch.isspace() for ch in limpio):
+            raise ValueError("El hash objetivo no puede contener espacios ni saltos de línea.")
+        if _PATRON_HASH_PELIGROSO.search(limpio):
+            raise ValueError("El hash objetivo contiene secuencias no permitidas.")
         return limpio
 
     @model_validator(mode="after")
